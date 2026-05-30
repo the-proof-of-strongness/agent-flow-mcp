@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Local agent-harness state (not part of the project)
+.omx/
+.mcp/
+AGENTS.md
+
+# Agent Flow runtime data
+.agent-flow-mcp/
+
+# Logs & misc
+*.log
+.DS_Store
