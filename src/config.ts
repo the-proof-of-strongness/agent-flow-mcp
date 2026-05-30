@@ -7,6 +7,9 @@ export type AgentFlowConfig = {
   dataDir: string;
   allowOrigins: string[];
   token?: string;
+  // Spec: raw payload storage must be configurable and off by default for
+  // sensitive environments. Enable with AGENT_FLOW_STORE_RAW=1.
+  storeRaw: boolean;
 };
 
 export type ConfigEnvironment = Partial<Record<string, string | undefined>>;
@@ -26,8 +29,13 @@ export function loadConfig(env: ConfigEnvironment = process.env): AgentFlowConfi
     port: Number.isFinite(port) ? port : 4173,
     dataDir,
     allowOrigins,
-    token: env.AGENT_FLOW_TOKEN || undefined
+    token: env.AGENT_FLOW_TOKEN || undefined,
+    storeRaw: isTruthy(env.AGENT_FLOW_STORE_RAW)
   };
+}
+
+function isTruthy(value: string | undefined): boolean {
+  return value === "1" || value === "true" || value === "yes";
 }
 
 function parseOrigins(value: string | undefined, port: number): string[] {

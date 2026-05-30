@@ -37,6 +37,19 @@ export function mapClaudeHook(body: unknown): WorkflowEvent[] {
   assign(payload, "cwd", firstString(record.cwd));
   assign(payload, "goal", firstString(record.prompt, record.user_prompt));
   assign(payload, "toolName", firstString(record.tool_name, record.toolName));
+  // Task lifecycle events become flow nodes — carry a node id + title.
+  assign(
+    payload,
+    "nodeId",
+    firstString(record.task_id, record.taskId, record.subagent_id, record.id)
+  );
+  if (type === "node_started" || type === "node_completed") {
+    assign(
+      payload,
+      "title",
+      firstString(record.description, record.title, record.task, record.tool_name)
+    );
+  }
   assign(
     payload,
     "phase",

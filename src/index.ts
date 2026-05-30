@@ -49,7 +49,8 @@ async function main(): Promise<void> {
       }); continuing with MCP only`
     );
   });
-  await startStdio(store);
+  const webPort = config.port === 0 ? 4173 : config.port;
+  await startStdio(store, `http://${config.host}:${webPort}`);
 }
 
 async function startWeb(
@@ -64,8 +65,8 @@ async function startWeb(
   );
 }
 
-async function startStdio(store: WorkflowStore): Promise<void> {
-  const server = createMcpServer({ store });
+async function startStdio(store: WorkflowStore, webBaseUrl: string): Promise<void> {
+  const server = createMcpServer({ store, webBaseUrl });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

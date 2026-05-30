@@ -404,6 +404,7 @@ const CLIENT_JS = `
   }
 
   function openDoc(node, docId) {
+    if (!selectedSessionId) { return; }
     var doc = (node.docs || []).filter(function (d) { return d.id === docId; })[0];
     if (!doc) { return; }
     $("modal-title").textContent = doc.title;
@@ -460,7 +461,15 @@ const CLIENT_JS = `
     var es = new EventSource("/api/events");
     es.addEventListener("snapshot", function (ev) {
       var data = JSON.parse(ev.data);
-      if (data.sessions) { data.sessions.forEach(upsertSession); }
+      // A snapshot is the authoritative full state — reset so server-side
+      // deletions do not linger across reconnects.
+      if (data.sessions) {
+        sessions = {};
+        if (selectedSessionId && !data.sessions.some(function (s) { return s.id === selectedSessionId; })) {
+          selectedSessionId = null;
+        }
+        data.sessions.forEach(upsertSession);
+      }
       if (data.session) { upsertSession(data.session); }
       renderAll();
     });

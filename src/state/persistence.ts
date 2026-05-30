@@ -24,6 +24,21 @@ export type Persistence = {
   readDoc(sessionId: string, relativePath: string): string | undefined;
 };
 
+const SAFE_ID = /^[A-Za-z0-9_.-]{1,128}$/;
+
+// Identifiers (sessionId/docId) flow in from untrusted ingest payloads and are
+// used to build filesystem paths. Reject anything that is not a plain id so a
+// crafted value like "../etc" or "..%2Fetc" cannot escape the data dir.
+export function isSafeId(id: string): boolean {
+  return SAFE_ID.test(id) && !id.includes("..");
+}
+
+function assertSafeId(id: string, field: string): void {
+  if (!isSafeId(id)) {
+    throw new Error(`Unsafe ${field}: ${id}`);
+  }
+}
+
 export function createPersistence(dataDir: string): Persistence {
   const sessionsDir = path.join(dataDir, "sessions");
   const eventsDir = path.join(dataDir, "events");
@@ -34,6 +49,8 @@ export function createPersistence(dataDir: string): Persistence {
     fs.mkdirSync(eventsDir, { recursive: true });
     fs.mkdirSync(docsDir, { recursive: true });
   }
+
+  ensureDirs();
 
   return {
     dataDir,
@@ -62,7 +79,8 @@ export function createPersistence(dataDir: string): Persistence {
     },
 
     persist(event: WorkflowEvent, session: WorkflowSession): void {
-      ensureDirs();
+      assertSafeId(event.sessionId, "sessionId");
+      assertSafeId(session.id, "sessionId");
       const safeEvent = redactSecrets(event);
       const safeSession = redactSecrets(session);
 
@@ -79,6 +97,8 @@ export function createPersistence(dataDir: string): Persistence {
     },
 
     writeDoc(sessionId: string, docId: string, content: string): string {
+      assertSafeId(sessionId, "sessionId");
+      assertSafeId(docId, "docId");
       const sessionDocsDir = path.join(docsDir, sessionId);
       fs.mkdirSync(sessionDocsDir, { recursive: true });
       const fileName = `${docId}.md`;

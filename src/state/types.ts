@@ -32,7 +32,8 @@ export type WorkflowEventType =
   | "test_recorded"
   | "doc_recorded"
   | "session_completed"
-  | "session_failed";
+  | "session_failed"
+  | "session_blocked";
 
 export type WorkflowEvent = {
   id: string;

@@ -7,10 +7,13 @@ import type { WorkflowEvent, WorkflowEventType } from "../state/types.js";
 
 export type McpServerOptions = {
   store?: WorkflowStore;
+  // Base URL of the flow board, returned by flow_start_session as `webUrl`.
+  webBaseUrl?: string;
 };
 
 export function createMcpServer(options: McpServerOptions = {}): McpServer {
   const store = options.store ?? defaultWorkflowStore;
+  const webBaseUrl = options.webBaseUrl;
   const server = new McpServer({
     name: "agent-flow-mcp",
     version: "0.1.0"
@@ -24,7 +27,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         description: tool.description,
         inputSchema: tool.inputSchema
       },
-      async (args) => handleToolCall(store, tool.name, args as Record<string, unknown>)
+      async (args) =>
+        handleToolCall(store, webBaseUrl, tool.name, args as Record<string, unknown>)
     );
   }
 
@@ -35,6 +39,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
 
 function handleToolCall(
   store: WorkflowStore,
+  webBaseUrl: string | undefined,
   toolName: string,
   args: Record<string, unknown>
 ) {
@@ -42,15 +47,25 @@ function handleToolCall(
   const event = toolCallToEvent(toolName, sessionId, args);
   const session = store.applyEvent(event);
 
+  const summary: Record<string, unknown> = {
+    ok: true,
+    sessionId: session.id,
+    eventType: event.type
+  };
+  // Spec: flow_start_session returns { sessionId, webUrl }.
+  if (toolName === "flow_start_session" && webBaseUrl) {
+    summary.webUrl = webBaseUrl;
+  }
+
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ ok: true, sessionId: session.id, eventType: event.type })
+        text: JSON.stringify(summary)
       }
     ],
     structuredContent: {
-      ok: true,
+      ...summary,
       session,
       event
     }
@@ -85,6 +100,8 @@ function toolNameToEventType(
     case "flow_add_summary":
       return "summary_added";
     case "flow_record_tool_event":
+      // failed maps to tool_completed but carries phase:"failed" so the reducer
+      // marks the tool node failed rather than complete.
       return args.phase === "started" ? "tool_started" : "tool_completed";
     case "flow_record_question":
       return "question_recorded";
@@ -93,7 +110,10 @@ function toolNameToEventType(
     case "flow_record_doc":
       return "doc_recorded";
     case "flow_complete_session":
-      return args.status === "complete" ? "session_completed" : "session_failed";
+      if (args.status === "complete") {
+        return "session_completed";
+      }
+      return args.status === "blocked" ? "session_blocked" : "session_failed";
     default:
       return "node_updated";
   }

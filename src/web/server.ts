@@ -1,8 +1,9 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 
 import type { AgentFlowConfig } from "../config.js";
 import { defaultWorkflowStore, type WorkflowStore } from "../state/store.js";
-import type { Persistence } from "../state/persistence.js";
+import { isSafeId, type Persistence } from "../state/persistence.js";
 import type { WorkflowDocRef, WorkflowEvent } from "../state/types.js";
 import { parseNormalizedEvent } from "../ingest/schemas.js";
 import { mapCodexHook } from "../ingest/codex-adapter.js";
@@ -64,19 +65,26 @@ async function handleRequest(
 
   applyCorsHeaders(config, request, response);
 
-  if (method === "OPTIONS") {
-    response.writeHead(204).end();
-    return;
-  }
-
+  // Origin is validated before any branch — including the OPTIONS preflight, so a
+  // disallowed origin never receives a successful preflight.
   if (!isOriginAllowed(config, request)) {
     writeJson(response, 403, { ok: false, error: "origin_not_allowed" });
     return;
   }
 
+  if (method === "OPTIONS") {
+    response.writeHead(204).end();
+    return;
+  }
+
   // GET / — flow board UI (first screen, no landing page).
   if (method === "GET" && path === "/") {
-    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": contentSecurityPolicy(),
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer"
+    });
     response.end(renderIndexHtml());
     return;
   }
@@ -101,6 +109,10 @@ async function handleRequest(
   }
 
   if (method === "GET" && path === "/api/sessions") {
+    if (!isAuthorized(config, request, url)) {
+      writeJson(response, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
     writeJson(response, 200, { sessions: store.getSessions() });
     return;
   }
@@ -112,28 +124,44 @@ async function handleRequest(
       writeJson(response, 401, { ok: false, error: "unauthorized" });
       return;
     }
-    openSseStream(store, request, response, {
-      sessionId: decodeURIComponent(sseMatch[1])
-    });
+    const sessionId = decodeSafeId(sseMatch[1]);
+    if (!sessionId) {
+      writeJson(response, 400, { ok: false, error: "invalid_session_id" });
+      return;
+    }
+    openSseStream(store, request, response, { sessionId });
     return;
   }
 
   // Document body viewer.
   const docMatch = path.match(/^\/api\/sessions\/([^/]+)\/docs\/([^/]+)$/);
   if (method === "GET" && docMatch) {
-    serveDoc(
-      store,
-      options.persistence,
-      decodeURIComponent(docMatch[1]),
-      decodeURIComponent(docMatch[2]),
-      response
-    );
+    if (!isAuthorized(config, request, url)) {
+      writeJson(response, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    const sessionId = decodeSafeId(docMatch[1]);
+    const docId = decodeSafeId(docMatch[2]);
+    if (!sessionId || !docId) {
+      writeJson(response, 400, { ok: false, error: "invalid_id" });
+      return;
+    }
+    serveDoc(store, options.persistence, sessionId, docId, response);
     return;
   }
 
   const sessionMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
   if (method === "GET" && sessionMatch) {
-    const session = store.getSession(decodeURIComponent(sessionMatch[1]));
+    if (!isAuthorized(config, request, url)) {
+      writeJson(response, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    const sessionId = decodeSafeId(sessionMatch[1]);
+    if (!sessionId) {
+      writeJson(response, 400, { ok: false, error: "invalid_session_id" });
+      return;
+    }
+    const session = store.getSession(sessionId);
     if (!session) {
       writeJson(response, 404, { ok: false, error: "session_not_found" });
       return;
@@ -142,13 +170,16 @@ async function handleRequest(
     return;
   }
 
-  // Ingest endpoints.
-  if (method === "POST" && path.startsWith("/api/ingest")) {
+  // Ingest endpoints (exact paths only).
+  if (
+    method === "POST" &&
+    (path === "/api/ingest" || path.startsWith("/api/ingest/"))
+  ) {
     if (!isAuthorized(config, request, url)) {
       writeJson(response, 401, { ok: false, error: "unauthorized" });
       return;
     }
-    await handleIngest(store, path, request, response);
+    await handleIngest(config, store, path, request, response);
     return;
   }
 
@@ -156,6 +187,7 @@ async function handleRequest(
 }
 
 async function handleIngest(
+  config: AgentFlowConfig,
   store: WorkflowStore,
   path: string,
   request: IncomingMessage,
@@ -163,7 +195,9 @@ async function handleIngest(
 ): Promise<void> {
   try {
     const body = await readJson(request);
-    const events = ingestToEvents(path, body);
+    const events = ingestToEvents(path, body).map((event) =>
+      config.storeRaw ? event : stripRaw(event)
+    );
     const sessions = events.map((event) => store.applyEvent(event));
     writeJson(response, 202, {
       ok: true,
@@ -262,17 +296,74 @@ function isAuthorized(
     return true;
   }
   const header = request.headers.authorization;
-  if (typeof header === "string" && header === `Bearer ${config.token}`) {
+  if (typeof header === "string" && safeEqual(header, `Bearer ${config.token}`)) {
     return true;
   }
   // EventSource cannot set headers, so a query token is accepted for SSE.
-  return url.searchParams.get("token") === config.token;
+  const queryToken = url.searchParams.get("token");
+  return queryToken !== null && safeEqual(queryToken, config.token);
 }
+
+// Constant-time comparison to avoid leaking the token through timing.
+function safeEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a);
+  const bBuf = Buffer.from(b);
+  if (aBuf.length !== bBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(aBuf, bBuf);
+}
+
+// Decode a URL path segment and return it only if it is a safe identifier
+// (blocks ../ and percent-encoded traversal). Returns undefined otherwise.
+function decodeSafeId(segment: string): string | undefined {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+  return isSafeId(decoded) ? decoded : undefined;
+}
+
+function stripRaw(event: WorkflowEvent): WorkflowEvent {
+  if (event.raw === undefined) {
+    return event;
+  }
+  const { raw: _raw, ...rest } = event;
+  return rest;
+}
+
+// Inline script/style are intentional (single-file board), so allow them via the
+// CSP while still locking everything else to same-origin.
+function contentSecurityPolicy(): string {
+  return [
+    "default-src 'self'",
+    "script-src 'unsafe-inline'",
+    "style-src 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "frame-ancestors 'none'"
+  ].join("; ");
+}
+
+const MAX_BODY_BYTES = 1_048_576; // 1 MiB
 
 function readJson(request: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("request_too_large"));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
     request.on("end", () => {
       try {
         const raw = Buffer.concat(chunks).toString("utf8");

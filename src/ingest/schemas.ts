@@ -22,7 +22,8 @@ const workflowEventType = z.enum([
   "test_recorded",
   "doc_recorded",
   "session_completed",
-  "session_failed"
+  "session_failed",
+  "session_blocked"
 ]);
 
 export const normalizedEventSchema = z.object({

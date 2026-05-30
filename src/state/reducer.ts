@@ -51,6 +51,39 @@ export function applyWorkflowEvent(
     case "node_updated":
       next.sessions[event.sessionId] = updateNode(session, event);
       return next;
+    case "node_started":
+      next.sessions[event.sessionId] = startNode(session, event);
+      return next;
+    case "node_completed":
+      next.sessions[event.sessionId] = readOptionalString(event.payload.nodeId)
+        ? updateNode(session, event, "complete")
+        : appendOnly(session, event);
+      return next;
+    case "node_blocked":
+      next.sessions[event.sessionId] = readOptionalString(event.payload.nodeId)
+        ? updateNode(session, event, "blocked")
+        : appendOnly(session, event);
+      return next;
+    case "tool_started":
+    case "tool_completed":
+      next.sessions[event.sessionId] = recordToolEvent(session, event);
+      return next;
+    case "goal_updated":
+      next.sessions[event.sessionId] = {
+        ...session,
+        goal: readOptionalString(event.payload.goal) ?? session.goal,
+        updatedAt: event.timestamp,
+        events: [...session.events, event]
+      };
+      return next;
+    case "session_blocked":
+      next.sessions[event.sessionId] = {
+        ...session,
+        status: "blocked",
+        updatedAt: event.timestamp,
+        events: [...session.events, event]
+      };
+      return next;
     case "test_recorded":
       next.sessions[event.sessionId] = recordTest(session, event);
       return next;
@@ -159,9 +192,20 @@ function replacePlan(session: WorkflowSession, event: WorkflowEvent): WorkflowSe
   };
 }
 
-function updateNode(session: WorkflowSession, event: WorkflowEvent): WorkflowSession {
+const TERMINAL_STATUSES = new Set<WorkflowStatus>([
+  "complete",
+  "failed",
+  "blocked",
+  "skipped"
+]);
+
+function updateNode(
+  session: WorkflowSession,
+  event: WorkflowEvent,
+  forcedStatus?: WorkflowStatus
+): WorkflowSession {
   const nodeId = readRequiredString(event.payload.nodeId, "nodeId");
-  const status = event.payload.status as WorkflowStatus | undefined;
+  const status = forcedStatus ?? readWorkflowStatus(event.payload.status);
   const nodes = session.nodes.map((node) => {
     if (node.id !== nodeId) {
       return node;
@@ -172,6 +216,10 @@ function updateNode(session: WorkflowSession, event: WorkflowEvent): WorkflowSes
       status: status ?? node.status,
       summary: readOptionalString(event.payload.summary) ?? node.summary,
       details: readOptionalString(event.payload.details) ?? node.details,
+      startedAt:
+        status === "in_progress" && !node.startedAt
+          ? event.timestamp
+          : node.startedAt,
       updatedAt: event.timestamp,
       completedAt: status === "complete" ? event.timestamp : node.completedAt
     };
@@ -180,13 +228,125 @@ function updateNode(session: WorkflowSession, event: WorkflowEvent): WorkflowSes
   return {
     ...session,
     updatedAt: event.timestamp,
-    activeNodeId:
-      status === "in_progress"
-        ? nodeId
-        : session.activeNodeId === nodeId && status === "complete"
-          ? undefined
-          : session.activeNodeId,
+    activeNodeId: nextActiveNodeId(session.activeNodeId, nodeId, status),
     nodes,
+    events: [...session.events, event]
+  };
+}
+
+function nextActiveNodeId(
+  current: string | undefined,
+  nodeId: string,
+  status: WorkflowStatus | undefined
+): string | undefined {
+  if (status === "in_progress") {
+    return nodeId;
+  }
+  // Clear the active marker once the active node reaches any terminal state, so
+  // a blocked/failed node stops pulsing.
+  if (current === nodeId && status && TERMINAL_STATUSES.has(status)) {
+    return undefined;
+  }
+  return current;
+}
+
+// Creates the node if it does not exist yet (hook-driven TaskCreated), otherwise
+// marks the existing node in_progress.
+function startNode(session: WorkflowSession, event: WorkflowEvent): WorkflowSession {
+  const nodeId =
+    readOptionalString(event.payload.nodeId) ??
+    readOptionalString(event.payload.title) ??
+    crypto.randomUUID();
+  const existing = session.nodes.find((node) => node.id === nodeId);
+  if (existing) {
+    return updateNode(session, event, "in_progress");
+  }
+
+  const node: WorkflowNode = {
+    id: nodeId,
+    title: readOptionalString(event.payload.title) ?? nodeId,
+    kind: "task",
+    status: "in_progress",
+    startedAt: event.timestamp,
+    updatedAt: event.timestamp,
+    order: session.nodes.length,
+    source: { type: "hook", eventName: event.type }
+  };
+
+  return {
+    ...session,
+    updatedAt: event.timestamp,
+    activeNodeId: nodeId,
+    nodes: [...session.nodes, node],
+    events: [...session.events, event]
+  };
+}
+
+// Tool lifecycle events become/refresh a dedicated tool node so passively-hooked
+// sessions still render something on the canvas. Keyed by toolName (or nodeId).
+function recordToolEvent(
+  session: WorkflowSession,
+  event: WorkflowEvent
+): WorkflowSession {
+  const toolName = readOptionalString(event.payload.toolName);
+  const baseId = readOptionalString(event.payload.nodeId) ?? toolName;
+  if (!baseId) {
+    return appendOnly(session, event);
+  }
+
+  const nodeId = readOptionalString(event.payload.nodeId)
+    ? baseId
+    : `tool:${baseId}`;
+  const phase = readOptionalString(event.payload.phase);
+  const status: WorkflowStatus =
+    phase === "failed"
+      ? "failed"
+      : event.type === "tool_completed"
+        ? "complete"
+        : "in_progress";
+
+  const existing = session.nodes.find((node) => node.id === nodeId);
+  const title =
+    readOptionalString(event.payload.title) ?? toolName ?? nodeId;
+
+  const node: WorkflowNode = existing
+    ? {
+        ...existing,
+        status,
+        summary: readOptionalString(event.payload.summary) ?? existing.summary,
+        updatedAt: event.timestamp,
+        completedAt: status === "complete" ? event.timestamp : existing.completedAt
+      }
+    : {
+        id: nodeId,
+        title,
+        kind: "tool",
+        status,
+        startedAt: event.timestamp,
+        updatedAt: event.timestamp,
+        order: session.nodes.length,
+        source: {
+          type: "hook",
+          eventName: event.type,
+          ...(toolName ? { toolName } : {})
+        }
+      };
+
+  return {
+    ...session,
+    updatedAt: event.timestamp,
+    activeNodeId: nextActiveNodeId(session.activeNodeId, nodeId, status),
+    nodes: existing
+      ? session.nodes.map((n) => (n.id === nodeId ? node : n))
+      : [...session.nodes, node],
+    events: [...session.events, event]
+  };
+}
+
+function appendOnly(session: WorkflowSession, event: WorkflowEvent): WorkflowSession {
+  return {
+    ...session,
+    updatedAt: event.timestamp,
     events: [...session.events, event]
   };
 }
@@ -197,7 +357,7 @@ function recordTest(session: WorkflowSession, event: WorkflowEvent): WorkflowSes
   const test: WorkflowTest = {
     id: testId,
     name: readRequiredString(event.payload.name, "name"),
-    status: event.payload.status as WorkflowTest["status"],
+    status: readTestStatus(event.payload.status),
     ...optionalProp("message", readOptionalString(event.payload.message)),
     ...optionalProp("lastRunAt", readOptionalString(event.payload.lastRunAt)),
     updatedAt: event.timestamp
@@ -309,7 +469,7 @@ function readPlanSteps(value: unknown): PlanStep[] {
       id: readOptionalString(step.id),
       title: readRequiredString(step.title, "title"),
       summary: readOptionalString(step.summary),
-      status: step.status as WorkflowStatus | undefined,
+      status: readWorkflowStatus(step.status),
       dependsOn: Array.isArray(step.dependsOn)
         ? step.dependsOn.filter((id): id is string => typeof id === "string")
         : undefined
@@ -321,6 +481,36 @@ function readAgent(value: unknown): WorkflowSession["agent"] {
     return value;
   }
   return "unknown";
+}
+
+const WORKFLOW_STATUSES: WorkflowStatus[] = [
+  "pending",
+  "in_progress",
+  "blocked",
+  "failed",
+  "complete",
+  "skipped"
+];
+
+const TEST_STATUSES: WorkflowTest["status"][] = [
+  "not_run",
+  "running",
+  "pass",
+  "fail",
+  "blocked",
+  "skipped"
+];
+
+function readWorkflowStatus(value: unknown): WorkflowStatus | undefined {
+  return WORKFLOW_STATUSES.includes(value as WorkflowStatus)
+    ? (value as WorkflowStatus)
+    : undefined;
+}
+
+function readTestStatus(value: unknown): WorkflowTest["status"] {
+  return TEST_STATUSES.includes(value as WorkflowTest["status"])
+    ? (value as WorkflowTest["status"])
+    : "not_run";
 }
 
 function readQuestionStatus(value: unknown): WorkflowQuestion["status"] {

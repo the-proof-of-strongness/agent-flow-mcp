@@ -1,4 +1,5 @@
 import { applyWorkflowEvent, createEmptyState } from "./reducer.js";
+import { redactSecrets } from "./redaction.js";
 import type { Persistence } from "./persistence.js";
 import type { WorkflowEvent, WorkflowSession, WorkflowState } from "./types.js";
 
@@ -28,7 +29,10 @@ export function createWorkflowStore(
   const subscribers = new Set<WorkflowSubscriber>();
 
   return {
-    applyEvent(event) {
+    applyEvent(rawEvent) {
+      // Redact before the event enters in-memory state, so every downstream
+      // consumer (SSE broadcast, snapshot replay, disk) sees scrubbed data.
+      const event = redactSecrets(rawEvent);
       state = applyWorkflowEvent(state, event);
       const session = state.sessions[event.sessionId];
 
@@ -37,7 +41,13 @@ export function createWorkflowStore(
       }
 
       for (const subscriber of subscribers) {
-        subscriber(event, session);
+        // A broken SSE connection must not abort the apply or starve other
+        // subscribers.
+        try {
+          subscriber(event, session);
+        } catch {
+          // Subscriber threw (e.g. write to a closed socket); keep going.
+        }
       }
 
       return session;
